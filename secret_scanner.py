@@ -6,17 +6,53 @@ Including client-side js bundles unpacking through map files.
 """
 
 import argparse
-import os
+import json
+import logging
+import re
 import sys
 import requests
-from urllib.parse import urlparse, ParseResult
+from urllib.parse import urlparse, urljoin, ParseResult
 from pathlib import Path
 
 
+# ANSI color codes
+class LogColors:
+    RED = '\033[91m'
+    YELLOW = '\033[93m'
+    BLUE = '\033[94m'
+    RESET = '\033[0m'
+
+
+class ColoredFormatter(logging.Formatter):
+    """Custom formatter with colors for different log levels."""
+    
+    COLORS = {
+        'ERROR': LogColors.RED,
+        'WARNING': LogColors.YELLOW,
+        'INFO': LogColors.YELLOW,
+        'DEBUG': LogColors.BLUE,
+    }
+    
+    def format(self, record):
+        levelname = record.levelname
+        color = self.COLORS.get(levelname, LogColors.RESET)
+        record.levelname = f"{color}[{levelname}]{LogColors.RESET}"
+        return super().format(record)
+
+
+# Configure logging with custom format and colors
+handler = logging.StreamHandler()
+handler.setFormatter(ColoredFormatter('%(levelname)s %(message)s'))
+logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+logger = logging.getLogger(__name__)
+
 # TODO configurable with spcecific arguments
-OUTPUT_DIR_ALLFILES_CONTENT = Path("hv_files_content")
+OUTPUT_DIR_ALLFILES_CONTENT = Path("hv_files_content_raw")
 OUTPUT_DIR_JSFILES_SOURCEMAPS = Path("js_files_sourcemaps")
 OUTPUT_DIR_JSFILES_UNPACKED = Path("js_files_unpacked")
+
+# Track processed sourcemaps to avoid duplicates
+_processed_sourcemaps = set()
 
 
 def parse_headers(header_string: str | None) -> dict:
@@ -72,6 +108,209 @@ def filename_from_url(parsed_url: ParseResult) -> str:
     return full
 
 
+def extract_sourcemap_url(js_content: bytes, base_url: str) -> str | None:
+    """
+    Extract sourceMappingURL from JS file content.
+    Looks for patterns like: //# sourceMappingURL=file.js.map
+    Returns absolute URL or None if not found.
+    """
+    try:
+        # Decode content to string
+        content_str = js_content.decode('utf-8', errors='ignore')
+        
+        # Search for sourceMappingURL pattern
+        # Common patterns: //# sourceMappingURL=, //@ sourceMappingURL=
+        # Capture URL up to and including .map extension
+        pattern = r'//[#@]\s*sourceMappingURL=(.+?\.map)'
+        match = re.search(pattern, content_str)
+        
+        if match:
+            map_url = match.group(1).strip()
+            # Resolve relative URL against base URL
+            return urljoin(base_url, map_url)
+        
+        return None
+    except Exception as e:
+        logger.warning(f"Error extracting sourcemap URL: {e}")
+        return None
+
+
+def sanitize_source_path(source_path: str) -> Path:
+    """
+    Clean and normalize source paths from sourcemaps.
+    Removes webpack:// prefixes and other protocol prefixes.
+    Returns a safe filesystem path.
+    """
+    # Remove webpack:// or similar protocol prefixes
+    cleaned = re.sub(r'^webpack://[^/]*/', '', source_path)
+    cleaned = re.sub(r'^[a-z]+://', '', cleaned)
+    
+    # Remove leading dots and slashes
+    cleaned = cleaned.lstrip('./')
+    
+    # Convert to Path and normalize
+    path = Path(cleaned)
+    
+    # Ensure the path doesn't escape the output directory
+    parts = []
+    for part in path.parts:
+        if part not in ('..', '.', ''):
+            parts.append(part)
+    
+    return Path(*parts) if parts else Path('unknown')
+
+
+def fetch_sourcemap(map_url: str, headers: dict) -> dict | None:
+    """
+    Fetch and parse a sourcemap file.
+    Saves the sourcemap to OUTPUT_DIR_JSFILES_SOURCEMAPS.
+    Returns parsed JSON dict or None on failure.
+    """
+    try:
+        logger.info(f"Fetching sourcemap: {map_url}")
+        resp = requests.get(map_url, headers=headers, timeout=15)
+        
+        if not resp.ok:
+            logger.warning(f"Failed to fetch sourcemap: HTTP {resp.status_code}")
+            return None
+        
+        # Parse JSON
+        sourcemap_data = json.loads(resp.content)
+        
+        # Save to file
+        parsed_url = urlparse(map_url)
+        filename = filename_from_url(parsed_url)
+        output_path = OUTPUT_DIR_JSFILES_SOURCEMAPS / f"map_{filename}"
+        
+        with output_path.open("w", encoding="utf-8") as f:
+            json.dump(sourcemap_data, f, indent=2)
+        
+        logger.info(f"Sourcemap saved to {output_path}")
+        return sourcemap_data
+        
+    except json.JSONDecodeError as e:
+        logger.error(f"Failed to parse sourcemap JSON from {map_url}: {e}")
+        return None
+    except requests.RequestException as e:
+        logger.warning(f"Network error fetching sourcemap {map_url}: {e}")
+        return None
+    except Exception as e:
+        logger.error(f"Unexpected error fetching sourcemap {map_url}: {e}")
+        return None
+
+def is_noise(source_path: str) -> bool:
+    """
+    Heuristics-based filter to exclude third-party dependencies and non-essential files.
+    Returns True if the source should be skipped.
+    """
+    # Skip sources ending with specific extensions
+    if re.search(r'\.(css|png|jpg|jpeg|gif|svg|map)$', source_path, re.IGNORECASE):
+        return True
+    
+    # Skip webpack internals (strictly '/webpack/' path)
+    if source_path == '/webpack/' or re.match(r'^/webpack/[^/]*$', source_path):
+        return True
+    
+    # Skip node_modules unless it also contains 'internal'
+    if 'node_modules' in source_path and 'internal' not in source_path:
+        return True
+    
+    return False
+
+
+def extract_sources_from_sourcemap(sourcemap_data: dict, original_url: str, headers: dict) -> None:
+    """
+    Extract and save source files from a sourcemap.
+    Handles both embedded sourcesContent and remote source fetching.
+    For each source, saves embedded content if available, otherwise attempts to fetch from URL.
+    """
+    sources = sourcemap_data.get('sources', [])
+    sources_content = sourcemap_data.get('sourcesContent', [])
+    
+    if not sources:
+        logger.warning("No sources found in sourcemap")
+        return
+    
+    logger.info(f"Processing {len(sources)} source files from sourcemap")
+    
+    # Prepare base URL for fetching remote sources
+    parsed_original = urlparse(original_url)
+    base_url = f"{parsed_original.scheme}://{parsed_original.netloc}"
+    
+    # Process each source by index
+    for i, source_path in enumerate(sources):
+        # Filter out third-party dependencies and non-essential files
+        if is_noise(source_path):
+            logger.info(f"Skipping filtered source: {source_path}")
+            continue
+        
+        content = None
+        content_source = None
+        
+        # Try to get content from sourcesContent first
+        if i < len(sources_content) and sources_content[i] is not None:
+            content = sources_content[i]
+            content_source = "embedded"
+        else:
+            # No embedded content, try to fetch from URL
+            try:
+                # Reconstruct URL using multiple strategies
+                if source_path.startswith('http://') or source_path.startswith('https://'):
+                    source_url = source_path
+                elif source_path.startswith('webpack://'):
+                    cleaned = re.sub(r'^webpack://[^/]*/', '', source_path)
+                    source_url = urljoin(base_url + '/', cleaned)
+                else:
+                    source_url = urljoin(base_url + '/', source_path.lstrip('/'))
+                
+                logger.info(f"Attempting to fetch source: {source_url}")
+                resp = requests.get(source_url, headers=headers, timeout=10)
+                
+                if resp.ok:
+                    content = resp.content
+                    content_source = "fetched"
+                else:
+                    logger.warning(f"Failed to fetch source {source_url}: HTTP {resp.status_code}")
+                    
+            except Exception as e:
+                logger.error(f"Error fetching source {source_path}: {e}")
+        
+        # Write content if we successfully obtained it
+        if content is not None:
+            try:
+                safe_path = sanitize_source_path(source_path)
+                output_path = OUTPUT_DIR_JSFILES_UNPACKED / safe_path
+                
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                
+                # Write as text if string, binary if bytes
+                if isinstance(content, str):
+                    with output_path.open("w", encoding="utf-8") as f:
+                        f.write(content)
+                else:
+                    with output_path.open("wb") as f:
+                        f.write(content)
+                
+                logger.info(f"Saved {content_source} source: {output_path}")
+                
+            except Exception as e:
+                logger.error(f"Error saving source {source_path}: {e}")
+
+
+def process_sourcemap_if_new(map_url: str, sourcemap_data: dict, headers: dict) -> bool:
+    """
+    Process a sourcemap only if it hasn't been processed before.
+    Returns True if processed, False if it was a duplicate.
+    """
+    if map_url in _processed_sourcemaps:
+        logger.info(f"Skipping duplicate sourcemap: {map_url}")
+        return False
+    
+    _processed_sourcemaps.add(map_url)
+    extract_sources_from_sourcemap(sourcemap_data, map_url, headers)
+    return True
+
+
 def ensure_output_dir():
     OUTPUT_DIR_ALLFILES_CONTENT.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR_JSFILES_SOURCEMAPS.mkdir(parents=True, exist_ok=True)
@@ -79,7 +318,7 @@ def ensure_output_dir():
 
 
 def fetch_and_save_content(url: str, headers: dict = {}):
-    print(f"[+] Fetching: {url}")
+    logger.info(f"Fetching: {url}")
 
     try:
         resp = requests.get(url, headers=headers, timeout=15)
@@ -98,37 +337,48 @@ def fetch_and_save_content(url: str, headers: dict = {}):
         with output_path.open("wb") as f:
             f.write(resp.content)
 
-        print(f"    -> saved to {output_path}")
+        logger.info(f"Saved to {output_path}")
 
-        # detect if JS file looking for .js extension in the url path - parse url string with urlparse() and remove any url query
-        if parsed_url.path.endswith(".js"):
-            print(f"[+] JS file detected: {url}")
-            # if so try to parse from the content sourceMappingURL keyword and get value after = (.map url)
-            if resp.content.find(b"sourceMappingURL=") != -1: # probably decode utf-8 required here
-                pass
-            # if sourceMappingURL kw is not found, postfix .map to the url and fetch the built or retrieved .map file
+        # Process sourcemaps for .map and .js files
+        if parsed_url.path.endswith(".map"):
+            logger.info(f"Direct sourcemap file detected: {url}")
+            try:
+                sourcemap_data = json.loads(resp.content)
+                process_sourcemap_if_new(url, sourcemap_data, headers)
+            except json.JSONDecodeError as e:
+                logger.error(f"Failed to parse sourcemap JSON: {e}")
+                
+        elif parsed_url.path.endswith(".js"):
+            logger.info(f"JS file detected: {url}")
+            
+            # Try to find sourceMappingURL in content
+            map_url = extract_sourcemap_url(resp.content, url)
+            
+            if map_url:
+                logger.info(f"Found sourceMappingURL: {map_url}")
+                map_data = fetch_sourcemap(map_url, headers)
+                if map_data:
+                    process_sourcemap_if_new(map_url, map_data, headers)
             else:
-                # fetch the built or retrieved .map file
-                    # if successful response save body to a specific file with js bundle file name in the proper directory, prefixed with 'map_' 
-                        # parse file for sources and sourcesContent fields
-                            # if both are found, traverse symmetrically both lists and save the content of each source file, in the proper directory OUTPUT_DIR_JSFILES_UNPACKED, from this base direcotry build dinamically the paths to soruce files replicating source file paths
-                            # if sourcesContent is empty, try to fetch each source.
-                                # handle url schema, replace with https:// and add original url domain name to reconstruct as much as possible a potential valid path in the target file system - consdering the scenario of local build directly in prod environment
-                                # request the built url
-                                # save body to a specific file with js bundle file name in the proper directory, prefixed with 'map_' 
+                # Try postfixing .map to the URL
+                map_url = url + ".map"
+                logger.info(f"No sourceMappingURL found, trying {map_url}")
+                map_data = fetch_sourcemap(map_url, headers)
+                if map_data:
+                    process_sourcemap_if_new(map_url, map_data, headers) 
             
 
     except requests.HTTPError as e:
-        print(f"[!] HTTP error: {e}")
+        logger.error(f"HTTP error: {e}")
 
     except requests.ConnectionError:
-        print(f"[!] Connection error while requesting {url}")
+        logger.error(f"Connection error while requesting {url}")
 
     except requests.Timeout:
-        print(f"[!] Timeout while requesting {url}")
+        logger.error(f"Timeout while requesting {url}")
 
     except Exception as e:
-        print(f"[!] Unexpected error for {url}: {e}")
+        logger.error(f"Unexpected error for {url}: {e}")
 
 
 
@@ -161,17 +411,17 @@ def main():
     try:
         urls = read_urls(input_path)
     except Exception as e:
-        print(f"[!] Failed to read input file: {e}")
+        logger.error(f"Failed to read input file: {e}")
         sys.exit(1)
 
     headers = parse_headers(args.headers)
 
     ensure_output_dir()
 
-    print(f"[*] Loaded {len(urls)} URLs")
-    print(f"[*] Output directory for all files content: {OUTPUT_DIR_ALLFILES_CONTENT.resolve()}")
-    print(f"[*] Output directory for js files sourcemaps: {OUTPUT_DIR_JSFILES_SOURCEMAPS.resolve()}")
-    print(f"[*] Output directory for js files unpacked: {OUTPUT_DIR_JSFILES_UNPACKED.resolve()}")
+    logger.info(f"Loaded {len(urls)} URLs")
+    logger.info(f"Output directory for all files content: {OUTPUT_DIR_ALLFILES_CONTENT.resolve()}")
+    logger.info(f"Output directory for js files sourcemaps: {OUTPUT_DIR_JSFILES_SOURCEMAPS.resolve()}")
+    logger.info(f"Output directory for js files unpacked: {OUTPUT_DIR_JSFILES_UNPACKED.resolve()}")
 
     for url in urls:
         fetch_and_save_content(url, headers)
