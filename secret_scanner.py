@@ -6,6 +6,7 @@ Including client-side js bundles unpacking through map files.
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import re
@@ -18,7 +19,8 @@ from pathlib import Path
 # ANSI color codes
 class LogColors:
     RED = '\033[91m'
-    YELLOW = '\033[93m'
+    CYAN = '\033[96m'
+    YELLOW = '\033[33m'
     BLUE = '\033[94m'
     RESET = '\033[0m'
 
@@ -29,22 +31,35 @@ class ColoredFormatter(logging.Formatter):
     COLORS = {
         'ERROR': LogColors.RED,
         'WARNING': LogColors.YELLOW,
-        'INFO': LogColors.YELLOW,
+        'INFO': LogColors.CYAN,
         'DEBUG': LogColors.BLUE,
     }
     
     def format(self, record):
         levelname = record.levelname
         color = self.COLORS.get(levelname, LogColors.RESET)
-        record.levelname = f"{color}[{levelname}]{LogColors.RESET}"
-        return super().format(record)
+        record.levelname = f"[{levelname}]"
+        formatted = super().format(record)
+        return f"{color}{formatted}{LogColors.RESET}"
 
 
 # Configure logging with custom format and colors
-handler = logging.StreamHandler()
-handler.setFormatter(ColoredFormatter('%(levelname)s %(message)s'))
-logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+console_handler = logging.StreamHandler()
+console_handler.setFormatter(ColoredFormatter('%(levelname)s %(message)s'))
+
+# File handler for ERROR logs only
+error_file_handler = logging.FileHandler('error_logs.txt', mode='a', encoding='utf-8')
+error_file_handler.setLevel(logging.ERROR)
+error_file_handler.setFormatter(logging.Formatter('%(asctime)s - [%(levelname)s] %(message)s'))
+
+warn_file_handler = logging.FileHandler('warn_logs.txt', mode='a', encoding='utf-8')
+warn_file_handler.setLevel(logging.WARNING)
+warn_file_handler.setFormatter(logging.Formatter('%(asctime)s - [%(levelname)s] %(message)s'))
+
+logging.basicConfig(level=logging.INFO, handlers=[console_handler, warn_file_handler, error_file_handler], force=True)
 logger = logging.getLogger(__name__)
+
+
 
 # TODO configurable with spcecific arguments
 OUTPUT_DIR_ALLFILES_CONTENT = Path("hv_files_content_raw")
@@ -53,6 +68,9 @@ OUTPUT_DIR_JSFILES_UNPACKED = Path("js_files_unpacked")
 
 # Track processed sourcemaps to avoid duplicates
 _processed_sourcemaps = set()
+
+# Track content hashes to avoid saving duplicate files
+_content_hashes = set()
 
 
 def parse_headers(header_string: str | None) -> dict:
@@ -93,13 +111,10 @@ def read_urls(file_path: Path) -> list[str]:
 def filename_from_url(parsed_url: ParseResult) -> str:
 
     # build full path starting from domain, excluding scheme + query
-    full = parsed_url.netloc + parsed_url.path
+    full = parsed_url.netloc.replace(".", "_") + parsed_url.path.replace("/", "_")
 
     # strip trailing slash
     full = full.rstrip("/")
-
-    # replace separators to make it filesystem-safe + readable
-    full = full.replace("/", "_").replace(".", "_")
 
     # fallback if everything disappeared (edge case)
     if not full:
@@ -171,16 +186,19 @@ def fetch_sourcemap(map_url: str, headers: dict) -> dict | None:
         resp = requests.get(map_url, headers=headers, timeout=15)
         
         if not resp.ok:
-            logger.warning(f"Failed to fetch sourcemap: HTTP {resp.status_code}")
+            logger.warning(f"Failed to fetch sourcemap: HTTP {resp.status_code} --> try with session cookies")
             return None
-        
+
+        if resp.headers['content-type'] == 'text/html':
+            logger.error(fr"failed to fetch sourcemap with {map_url} - returned index HTML page --> try with session cookies")
+            return None
         # Parse JSON
         sourcemap_data = json.loads(resp.content)
         
         # Save to file
         parsed_url = urlparse(map_url)
         filename = filename_from_url(parsed_url)
-        output_path = OUTPUT_DIR_JSFILES_SOURCEMAPS / f"map_{filename}"
+        output_path = OUTPUT_DIR_JSFILES_SOURCEMAPS / filename
         
         with output_path.open("w", encoding="utf-8") as f:
             json.dump(sourcemap_data, f, indent=2)
@@ -207,14 +225,40 @@ def is_noise(source_path: str) -> bool:
     if re.search(r'\.(css|png|jpg|jpeg|gif|svg|map)$', source_path, re.IGNORECASE):
         return True
     
-    # Skip webpack internals (strictly '/webpack/' path)
-    if source_path == '/webpack/' or re.match(r'^/webpack/[^/]*$', source_path):
+    # Skip webpack internals (paths starting with /webpack/ that don't have file extensions)
+    if source_path.startswith('/webpack/') and not re.search(r'\.\w+$', source_path):
         return True
     
     # Skip node_modules unless it also contains 'internal'
     if 'node_modules' in source_path and 'internal' not in source_path:
         return True
     
+
+    return False
+
+
+def is_duplicated_source(content: str|bytes) -> bool:
+    """
+    Check if content is a duplicate by comparing its hash against previously seen content.
+    Returns True if duplicate (hash already exists), False if new content.
+    Automatically adds new content hash to the tracking set.
+    """
+    # Convert string to bytes if needed
+    if isinstance(content, str):
+        content_bytes = content.encode('utf-8')
+    else:
+        content_bytes = content
+    
+    # Compute MD5 hash (fast and sufficient for deduplication)
+    content_hash = hashlib.md5(content_bytes).hexdigest()
+    
+    # Check if hash already exists
+    if content_hash in _content_hashes:
+        logger.info(f"Detected duplicated source with hash {content_hash}")
+        return True
+    
+    # Add new hash to set
+    _content_hashes.add(content_hash)
     return False
 
 
@@ -276,25 +320,32 @@ def extract_sources_from_sourcemap(sourcemap_data: dict, original_url: str, head
                 logger.error(f"Error fetching source {source_path}: {e}")
         
         # Write content if we successfully obtained it
-        if content is not None:
-            try:
-                safe_path = sanitize_source_path(source_path)
-                output_path = OUTPUT_DIR_JSFILES_UNPACKED / safe_path
-                
-                output_path.parent.mkdir(parents=True, exist_ok=True)
-                
-                # Write as text if string, binary if bytes
-                if isinstance(content, str):
-                    with output_path.open("w", encoding="utf-8") as f:
-                        f.write(content)
-                else:
-                    with output_path.open("wb") as f:
-                        f.write(content)
-                
-                logger.info(f"Saved {content_source} source: {output_path}")
-                
-            except Exception as e:
-                logger.error(f"Error saving source {source_path}: {e}")
+        # TODO 
+        if is_duplicated_source(content):
+            logger.info(f"Skipping duplicated source with path {source_path} of {parsed_original.netloc + parsed_original.path}")
+            continue
+        if content is None:
+            logger.info(f"No fetched content for {source_path}")
+            continue
+
+        try:
+            safe_path = sanitize_source_path(source_path)
+            output_path = OUTPUT_DIR_JSFILES_UNPACKED / (parsed_original.netloc.replace(".", "_") + parsed_original.path.replace("/", "_")).strip("/") / safe_path
+            
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            
+            # Write as text if string, binary if bytes
+            if isinstance(content, str):
+                with output_path.open("w", encoding="utf-8") as f:
+                    f.write(content)
+            else:
+                with output_path.open("wb") as f:
+                    f.write(content)
+            
+            logger.info(f"Saved {content_source} source: {output_path}")
+            
+        except Exception as e:
+            logger.error(f"Error saving source {source_path}: {e}")
 
 
 def process_sourcemap_if_new(map_url: str, sourcemap_data: dict, headers: dict) -> bool:
@@ -426,7 +477,7 @@ def main():
     for url in urls:
         fetch_and_save_content(url, headers)
 
-    # scan_retrieved_hv_files_content()
+    logger.info(f"files and unpacked sources fetching completed")
 
 if __name__ == "__main__":
     main()
