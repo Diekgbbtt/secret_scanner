@@ -9,7 +9,9 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import re
+import subprocess
 import sys
 import requests
 from urllib.parse import urlparse, urljoin, ParseResult
@@ -62,8 +64,8 @@ logger = logging.getLogger(__name__)
 
 
 # TODO configurable with spcecific arguments
-OUTPUT_DIR_ALLFILES_CONTENT = Path("hv_files_content_raw")
-OUTPUT_DIR_JSFILES_SOURCEMAPS = Path("js_files_sourcemaps")
+OUTPUT_DIR_RAWFILES_CONTENT = Path("hv_files_content_raw")
+# OUTPUT_DIR_JSFILES_SOURCEMAPS = Path("js_files_sourcemaps")
 OUTPUT_DIR_JSFILES_UNPACKED = Path("js_files_unpacked")
 
 # Track processed sourcemaps to avoid duplicates
@@ -162,6 +164,10 @@ def sanitize_source_path(source_path: str) -> Path:
     
     # Remove leading dots and slashes
     cleaned = cleaned.lstrip('./')
+
+    # Strip query parameters and metadata (e.g., index.tsx?9550 -> index.tsx)
+    if '?' in cleaned:
+        cleaned = cleaned.split('?')[0]
     
     # Convert to Path and normalize
     path = Path(cleaned)
@@ -178,7 +184,6 @@ def sanitize_source_path(source_path: str) -> Path:
 def fetch_sourcemap(map_url: str, headers: dict) -> dict | None:
     """
     Fetch and parse a sourcemap file.
-    Saves the sourcemap to OUTPUT_DIR_JSFILES_SOURCEMAPS.
     Returns parsed JSON dict or None on failure.
     """
     try:
@@ -195,15 +200,15 @@ def fetch_sourcemap(map_url: str, headers: dict) -> dict | None:
         # Parse JSON
         sourcemap_data = json.loads(resp.content)
         
-        # Save to file
-        parsed_url = urlparse(map_url)
-        filename = filename_from_url(parsed_url)
-        output_path = OUTPUT_DIR_JSFILES_SOURCEMAPS / filename
+        # # Save to file
+        # parsed_url = urlparse(map_url)
+        # filename = filename_from_url(parsed_url)
+        # output_path = OUTPUT_DIR_JSFILES_SOURCEMAPS / filename
         
-        with output_path.open("w", encoding="utf-8") as f:
-            json.dump(sourcemap_data, f, indent=2)
+        # with output_path.open("w", encoding="utf-8") as f:
+        #     json.dump(sourcemap_data, f, indent=2)
         
-        logger.info(f"Sourcemap saved to {output_path}")
+        # logger.info(f"Sourcemap saved to {output_path}")
         return sourcemap_data
         
     except json.JSONDecodeError as e:
@@ -222,12 +227,14 @@ def is_noise(source_path: str) -> bool:
     Returns True if the source should be skipped.
     """
     # Skip sources ending with specific extensions
-    if re.search(r'\.(css|png|jpg|jpeg|gif|svg|map)$', source_path, re.IGNORECASE):
+    if re.search(r'\.(css|scss|png|jpg|jpeg|gif|svg|map)$', source_path, re.IGNORECASE):
         return True
     
-    # Skip webpack internals (paths starting with /webpack/ that don't have file extensions)
-    if source_path.startswith('/webpack/') and not re.search(r'\.\w+$', source_path):
+    # Skip webpack runtime / bootstrap internal modules
+    # Filter paths without extensions or containing runtime/bootstrap
+    if source_path.rfind('/webpack/') != -1:
         return True
+    
     
     # Skip node_modules unless it also contains 'internal'
     if 'node_modules' in source_path and 'internal' not in source_path:
@@ -363,8 +370,8 @@ def process_sourcemap_if_new(map_url: str, sourcemap_data: dict, headers: dict) 
 
 
 def ensure_output_dir():
-    OUTPUT_DIR_ALLFILES_CONTENT.mkdir(parents=True, exist_ok=True)
-    OUTPUT_DIR_JSFILES_SOURCEMAPS.mkdir(parents=True, exist_ok=True)
+    OUTPUT_DIR_RAWFILES_CONTENT.mkdir(parents=True, exist_ok=True)
+    #OUTPUT_DIR_JSFILES_SOURCEMAPS.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR_JSFILES_UNPACKED.mkdir(parents=True, exist_ok=True)
 
 
@@ -383,7 +390,7 @@ def fetch_and_save_content(url: str, headers: dict = {}):
 
         parsed_url = urlparse(url)
         filename = filename_from_url(parsed_url)
-        output_path = OUTPUT_DIR_ALLFILES_CONTENT / filename
+        output_path = OUTPUT_DIR_RAWFILES_CONTENT / filename
 
         with output_path.open("wb") as f:
             f.write(resp.content)
@@ -431,13 +438,24 @@ def fetch_and_save_content(url: str, headers: dict = {}):
     except Exception as e:
         logger.error(f"Unexpected error for {url}: {e}")
 
+def iter_scan_targets():
+    """Yield all files/dirs to scan."""
+    yield from OUTPUT_DIR_RAWFILES_CONTENT.iterdir()
+    yield from OUTPUT_DIR_JSFILES_UNPACKED.iterdir()
 
 
-def scan_retrieved_hv_files_content():
-    pass
+def semgrep_secrets_scan_content():
+    
+    # TODO : refactor spawn child process and make it run iteratively semgrep targetting single sources directories and bundles directory
+    for item in iter_scan_targets():
+        subprocess.run(["semgrep", "scan", "--config=p/secrets", "--config=$HOME/.semgrep/general_secrets_rules/*.yaml", "--json", "--json-output=semgrep_secrets_detedted_sources.json", item])
 
 
 def main():
+    # TODO
+    # check for semgrep intallation and usabiility
+    # check for login to semgrep platform - necessarry to run pro rules
+
     parser = argparse.ArgumentParser(
         description="Download remote web files listed in a file"
     )
@@ -455,6 +473,13 @@ def main():
         help='Optional headers string, e.g. "Authorization: Bearer x; Cookie: a=b"',
     )
 
+    parser.add_argument(
+        "-scf",
+        "--skip-content-fetch",
+        help='Skip content fetching and only scan semgrep rules',
+        default=False,
+    )
+
     args = parser.parse_args()
 
     input_path = Path(args.input).expanduser().resolve()
@@ -465,19 +490,31 @@ def main():
         logger.error(f"Failed to read input file: {e}")
         sys.exit(1)
 
-    headers = parse_headers(args.headers)
+    if not args.skip_content_fetch:
 
-    ensure_output_dir()
+        headers = parse_headers(args.headers)
 
-    logger.info(f"Loaded {len(urls)} URLs")
-    logger.info(f"Output directory for all files content: {OUTPUT_DIR_ALLFILES_CONTENT.resolve()}")
-    logger.info(f"Output directory for js files sourcemaps: {OUTPUT_DIR_JSFILES_SOURCEMAPS.resolve()}")
-    logger.info(f"Output directory for js files unpacked: {OUTPUT_DIR_JSFILES_UNPACKED.resolve()}")
+        ensure_output_dir()
 
-    for url in urls:
-        fetch_and_save_content(url, headers)
+        logger.info(f"Loaded {len(urls)} URLs")
+        logger.info(f"Output directory for all files content: {OUTPUT_DIR_RAWFILES_CONTENT.resolve()}")
+        # logger.info(f"Output directory for js files sourcemaps: {OUTPUT_DIR_JSFILES_SOURCEMAPS.resolve()}")
+        logger.info(f"Output directory for js files unpacked: {OUTPUT_DIR_JSFILES_UNPACKED.resolve()}")
 
-    logger.info(f"files and unpacked sources fetching completed")
+        for url in urls:
+            fetch_and_save_content(url, headers)
+
+        logger.info(f"files and unpacked sources fetching completed")
+
+    # TODO
+    # log number of duplicated sources and maps skipped
+    # log time taken
+    # log size of output directories similar to du -sh
+
+    semgrep_secrets_scan_content()
+
+    logger.info(f"semgrep secrets scan completed")
+
 
 if __name__ == "__main__":
     main()
