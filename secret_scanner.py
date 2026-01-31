@@ -11,12 +11,13 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 import requests
 from urllib.parse import urlparse, urljoin, ParseResult
 from pathlib import Path
-
 
 # ANSI color codes
 class LogColors:
@@ -73,6 +74,22 @@ _processed_sourcemaps = set()
 
 # Track content hashes to avoid saving duplicate files
 _content_hashes = set()
+
+# Counters for skipped duplicates
+_skipped_duplicate_sources = 0
+_skipped_duplicate_maps = 0
+
+
+def get_directory_size(path: Path) -> int:
+    """Calculate total size of a directory in bytes."""
+    if not path.exists():
+        return 0
+    
+    total = 0
+    for entry in path.rglob('*'):
+        if entry.is_file():
+            total += entry.stat().st_size
+    return total
 
 
 def parse_headers(header_string: str | None) -> dict:
@@ -227,6 +244,7 @@ def is_noise(source_path: str) -> bool:
     Returns True if the source should be skipped.
     """
     # Skip sources ending with specific extensions
+    # TODO : integrate with no extension --> check <ANON>
     if re.search(r'\.(css|scss|png|jpg|jpeg|gif|svg|map)$', source_path, re.IGNORECASE):
         return True
     
@@ -237,7 +255,7 @@ def is_noise(source_path: str) -> bool:
     
     
     # Skip node_modules unless it also contains 'internal'
-    if 'node_modules' in source_path and 'internal' not in source_path:
+    if '/node_modules/' in source_path and '/internal/' not in source_path:
         return True
     
 
@@ -250,6 +268,8 @@ def is_duplicated_source(content: str|bytes) -> bool:
     Returns True if duplicate (hash already exists), False if new content.
     Automatically adds new content hash to the tracking set.
     """
+    global _skipped_duplicate_sources
+    
     # Convert string to bytes if needed
     if isinstance(content, str):
         content_bytes = content.encode('utf-8')
@@ -261,7 +281,7 @@ def is_duplicated_source(content: str|bytes) -> bool:
     
     # Check if hash already exists
     if content_hash in _content_hashes:
-        logger.info(f"Detected duplicated source with hash {content_hash}")
+        _skipped_duplicate_sources += 1
         return True
     
     # Add new hash to set
@@ -326,9 +346,7 @@ def extract_sources_from_sourcemap(sourcemap_data: dict, original_url: str, head
             except Exception as e:
                 logger.error(f"Error fetching source {source_path}: {e}")
         
-        # Write content if we successfully obtained it
-        # TODO 
-        if is_duplicated_source(content):
+        if is_duplicated_source(content) and not args.skip_sources_duplicates:
             logger.info(f"Skipping duplicated source with path {source_path} of {parsed_original.netloc + parsed_original.path}")
             continue
         if content is None:
@@ -360,7 +378,10 @@ def process_sourcemap_if_new(map_url: str, sourcemap_data: dict, headers: dict) 
     Process a sourcemap only if it hasn't been processed before.
     Returns True if processed, False if it was a duplicate.
     """
+    global _skipped_duplicate_maps
+    
     if map_url in _processed_sourcemaps:
+        _skipped_duplicate_maps += 1
         logger.info(f"Skipping duplicate sourcemap: {map_url}")
         return False
     
@@ -444,17 +465,169 @@ def iter_scan_targets():
     yield from OUTPUT_DIR_JSFILES_UNPACKED.iterdir()
 
 
-def semgrep_secrets_scan_content():
+def check_semgrep_installation() -> bool:
+    """
+    Check if semgrep is installed and available in PATH.
+    Returns True if semgrep is available, False otherwise.
+    """
+    if not shutil.which('semgrep'):
+        logger.error("Semgrep is not installed or not found in PATH")
+        logger.error("Install semgrep: pip install semgrep or brew install semgrep")
+        return False
     
-    # TODO : refactor spawn child process and make it run iteratively semgrep targetting single sources directories and bundles directory
-    for item in iter_scan_targets():
-        subprocess.run(["semgrep", "scan", "--config=p/secrets", "--config=$HOME/.semgrep/general_secrets_rules/*.yaml", "--json", "--json-output=semgrep_secrets_detedted_sources.json", item])
+    # Check semgrep version
+    try:
+        result = subprocess.run(
+            ['semgrep', '--version'],
+            capture_output=True,
+            text=True,
+            timeout=5
+        )
+        if result.returncode == 0:
+            version = result.stdout.strip()
+            logger.info(f"Semgrep found: {version}")
+            return True
+        else:
+            logger.error("Semgrep command failed")
+            return False
+    except subprocess.TimeoutExpired:
+        logger.error("Semgrep version check timed out")
+        return False
+    except Exception as e:
+        logger.error(f"Error checking semgrep: {e}")
+        return False
 
+
+def check_semgrep_login() -> bool:
+    """
+    Check if user is logged in to Semgrep platform (required for Pro rules).
+    Returns True if logged in, False otherwise.
+    parse $HOME/.semgrep/settings.yml or 
+    check for environment variable SEMGREP_APP_TOKEN
+    """
+    # TODO : implement + handle semgrep settings not under $HOME
+    try:
+        pass
+    except subprocess.TimeoutExpired:
+        logger.error("Semgrep login check timed out")
+        return False
+    except Exception as e:
+        logger.warning(f"Could not verify Semgrep login: {e}")
+        logger.warning("Continuing with available rules...")
+        return False
+
+
+def semgrep_secrets_scan_content(args: argparse.Namespace):
+    """
+    Run semgrep scan on each target individually for better semantic analysis.
+    Uses a single shell subprocess with jq to extract results as JSONL.
+    Output: semgrep_secrets_detected.jsonl (one JSON object per line, parseable with jsonlines library)
+    """
+    
+    logger.info("Starting semgrep secret scanning...")
+    
+    # Collect all scan targets
+    scan_targets: list[Path] = []
+    
+    # Add all subdirectories from unpacked JS files
+    if OUTPUT_DIR_JSFILES_UNPACKED.exists():
+        for item in OUTPUT_DIR_JSFILES_UNPACKED.iterdir():
+            if item.is_dir() or item.is_file():
+                scan_targets.append(item)
+    
+    # Add all files from raw content
+    if OUTPUT_DIR_RAWFILES_CONTENT.exists():
+        for item in OUTPUT_DIR_RAWFILES_CONTENT.iterdir():
+            if item.is_file():
+                scan_targets.append(item)
+    
+    if not scan_targets:
+        logger.warning("No targets found to scan")
+        return
+    
+    logger.info(f"Found {len(scan_targets)} targets to scan individually")
+    
+    # Check jq is available (needed to extract .results[] from semgrep output)
+    if not shutil.which('jq'):
+        logger.error("jq is required for extracting results. Install with: brew install jq")
+        return
+    
+    # Write targets to temp file (handles many targets, avoids command line limits)
+    targets_file = Path(".semgrep_targets.txt")
+    results_jsonl = Path("semgrep_secrets_detected.jsonl")
+    
+    with targets_file.open("w", encoding="utf-8") as f:
+        for target in scan_targets:
+            f.write(f"{target}\n")
+    
+    # Clear any previous results
+    results_jsonl.unlink(missing_ok=True)
+    
+    # Build shell script:
+    # 1. Loop over each target from file
+    # 2. Run semgrep, pipe to jq to extract .results[] as compact JSONL
+    # 3. Append to results file (JSONL format - one JSON object per line)
+    shell_script = f"""
+set -e
+count=0
+total=$(wc -l < "{targets_file}" | tr -d ' ')
+
+while IFS= read -r target; do
+    count=$((count + 1))
+    echo "[semgrep] [$count/$total] Scanning: $target"
+    
+    semgrep scan \\
+        --config=p/secrets \\
+        --no-git-ignore \\
+        --scan-unknown-extensions \\
+        --max-target-bytes={args.semgrep_max_file_size} \\
+        --timeout=90 \\
+        --config="{Path.home()}/.semgrep/general_secrets_rules/" \\
+        --json \\
+        "$target" 2>/dev/null | jq -c '.results[]' >> "{results_jsonl}" || true
+        
+done < "{targets_file}"
+
+"""
+    
+    try:
+        result = subprocess.run(
+            shell_script,
+            shell=True,
+            executable='/bin/bash',
+            capture_output=True,
+            text=True
+        )
+        
+        # Print shell output to logger
+        for line in result.stdout.strip().split('\n'):
+            if line:
+                logger.info(line.replace('[semgrep] ', ''))
+        
+        if result.returncode != 0:
+            logger.error(f"Shell script failed: {result.stderr}")
+        else:
+            # Count findings
+            if results_jsonl.exists():
+                with results_jsonl.open() as f:
+                    findings_count = sum(1 for _ in f)
+                logger.info(f"Total findings: {findings_count}")
+            logger.info(f"Results saved to: {results_jsonl}")
+            
+    except Exception as e:
+        logger.error(f"Error running semgrep scan: {e}")
+    finally:
+        # Cleanup temp targets file only (keep results_jsonl for later parsing)
+        targets_file.unlink(missing_ok=True)
 
 def main():
-    # TODO
-    # check for semgrep intallation and usabiility
-    # check for login to semgrep platform - necessarry to run pro rules
+    # Check semgrep installation and login status
+    if not check_semgrep_installation():
+        logger.error("Semgrep is required for secret scanning. Exiting.")
+        sys.exit(1)
+    
+    # Check login (warning only, not fatal)
+    check_semgrep_login()
 
     parser = argparse.ArgumentParser(
         description="Download remote web files listed in a file"
@@ -480,6 +653,21 @@ def main():
         default=False,
     )
 
+    parser.add_argument(
+        "-smfs",
+        "--semgrep-max-file-size",
+        help='max files size in bytes used to configure semgrep. Default 1 MB. Be careful, setting high values will likely cause semgrep to use a lot of memory ',
+        default=1000000,
+    )
+
+    parser.add_argument(
+        "-ssd",
+        "--skip-sources-duplicates",
+        help='skip saving duplicated bundle sources. If all sources are scanned together, will be forced to true to prevent misleading semantic analysis. If sources are scanned singularly, it may dimish semantic analysis, but reduce drastically used space. Default True',
+        default=True,
+    )
+
+    global args
     args = parser.parse_args()
 
     input_path = Path(args.input).expanduser().resolve()
@@ -501,19 +689,35 @@ def main():
         # logger.info(f"Output directory for js files sourcemaps: {OUTPUT_DIR_JSFILES_SOURCEMAPS.resolve()}")
         logger.info(f"Output directory for js files unpacked: {OUTPUT_DIR_JSFILES_UNPACKED.resolve()}")
 
+        # Start timing
+        start_time = time.time()
+
         for url in urls:
             fetch_and_save_content(url, headers)
 
-        logger.info(f"files and unpacked sources fetching completed")
+        # Calculate elapsed time
+        elapsed_time = time.time() - start_time
 
-    # TODO
-    # log number of duplicated sources and maps skipped
-    # log time taken
-    # log size of output directories similar to du -sh
+        logger.info("=" * 60)
+        logger.info("Fetching completed - Summary")
+        logger.info("=" * 60)
+        logger.info(f"Time taken: {elapsed_time:.2f} seconds")
+        logger.info(f"Duplicated sources skipped: {_skipped_duplicate_sources}")
+        logger.info(f"Duplicated sourcemaps skipped: {_skipped_duplicate_maps}")
+        logger.info(f"Unique sources saved: {len(_content_hashes)}")
+        logger.info(f"Unique sourcemaps processed: {len(_processed_sourcemaps)}")
+        
+        # Log directory sizes (in MB)
+        raw_size = get_directory_size(OUTPUT_DIR_RAWFILES_CONTENT)
+        unpacked_size = get_directory_size(OUTPUT_DIR_JSFILES_UNPACKED)
+        logger.info(f"Size of {OUTPUT_DIR_RAWFILES_CONTENT}: {raw_size / 1024 / 1024:.2f} MB")
+        logger.info(f"Size of {OUTPUT_DIR_JSFILES_UNPACKED}: {unpacked_size / 1024 / 1024:.2f} MB")
+        logger.info(f"Total size: {(raw_size + unpacked_size) / 1024 / 1024:.2f} MB")
+        logger.info("=" * 60)
 
-    semgrep_secrets_scan_content()
+    # semgrep_secrets_scan_content(args)
 
-    logger.info(f"semgrep secrets scan completed")
+    # logger.info(f"semgrep secrets scan completed")
 
 
 if __name__ == "__main__":
