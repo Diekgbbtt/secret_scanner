@@ -15,9 +15,12 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, asdict
+from pathlib import Path
+
 import requests
 from urllib.parse import urlparse, urljoin, ParseResult
-from pathlib import Path
 
 # ANSI color codes
 class LogColors:
@@ -78,6 +81,270 @@ _content_hashes = set()
 # Counters for skipped duplicates
 _skipped_duplicate_sources = 0
 _skipped_duplicate_maps = 0
+
+
+# ============================================================================
+# REGEX-BASED SECRET PATTERNS
+# Extracted from semgrep rules and gitleaks patterns
+# ============================================================================
+
+SECRET_PATTERNS = [
+    # ==================== AWS ====================
+    ("AWS Access Key ID", r"(A3T[A-Z0-9]|AKIA|ACCA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA|ASCA|APKA)[A-Z0-9]{16}"),
+    ("AWS Secret Access Key", r'(?i)aws(.{0,20})?[\'"][0-9a-zA-Z/+]{40}[\'"]'),
+    ("AWS Session Token", r"(?i)(AWS_SESSION_TOKEN)\s*(:|=>|=)\s*[A-Za-z0-9/+=]{16,}"),
+    ("AWS Bedrock API Key", r"ABSK[A-Za-z0-9+/]{109,269}={0,2}"),
+    ("AWS MWS Key", r"amzn\.mws\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
+    ("AWS Cognito Pool", r"(us-east-1|us-east-2|us-west-1|us-west-2|sa-east-1|eu-west-1|eu-central-1|ap-northeast-1|ap-southeast-1|ap-southeast-2):[0-9A-Za-z]{8}-[0-9A-Za-z]{4}-[0-9A-Za-z]{4}-[0-9A-Za-z]{4}-[0-9A-Za-z]{12}"),
+    ("AWS S3 Bucket", r"(?i)(?:[a-zA-Z0-9_-]+s3\.amazonaws\.com|s3://[a-zA-Z0-9._-]+|[a-zA-Z0-9._-]+\.s3\.amazonaws\.com)"),
+    ("Amazon SNS Topic", r"arn:aws:sns:[a-z0-9-]+:[0-9]+:[A-Za-z0-9_-]+"),
+
+    # ==================== Google ====================
+    ("Google API Key", r"AIza[0-9A-Za-z_-]{35}"),
+    ("Google OAuth Access Token", r"ya29\.[0-9A-Za-z_-]+"),
+    ("Google GCP Service Account", r'"type":\s*"service_account"'),
+    ("Firebase Database", r"[a-z0-9.-]+\.firebaseio\.com|[a-z0-9.-]+\.firebaseapp\.com"),
+
+    # ==================== GitHub ====================
+    ("GitHub Personal Access Token", r"ghp_[A-Za-z0-9_]{36,}"),
+    ("GitHub OAuth Access Token", r"gho_[A-Za-z0-9_]{36,}"),
+    ("GitHub App Token", r"(?:ghu|ghs)_[A-Za-z0-9_]{36,}"),
+    ("GitHub Refresh Token", r"ghr_[A-Za-z0-9_]{76,}"),
+
+    # ==================== GitLab ====================
+    ("GitLab Personal Access Token", r"glpat-[\w-]{20}"),
+    ("GitLab Pipeline Trigger Token", r"glptt-[0-9a-f]{40}"),
+    ("GitLab Runner Token", r"glrt-[0-9a-zA-Z_-]{20}"),
+    ("GitLab Deploy Token", r"gldt-[0-9a-zA-Z_-]{20}"),
+    ("GitLab CI/CD Job Token", r"glcbt-[0-9a-zA-Z]{1,5}_[0-9a-zA-Z_-]{20}"),
+    ("GitLab Feed Token", r"glft-[0-9a-zA-Z_-]{20}"),
+    ("GitLab K8s Agent Token", r"glagent-[0-9a-zA-Z_-]{50}"),
+    ("GitLab OIDC Secret", r"gloas-[0-9a-zA-Z_-]{64}"),
+    ("GitLab Incoming Mail Token", r"glimt-[0-9a-zA-Z_-]{25}"),
+    ("GitLab Feature Flag Token", r"glffct-[0-9a-zA-Z_-]{20}"),
+    ("GitLab SCIM Token", r"glsoat-[0-9a-zA-Z_-]{20}"),
+
+    # ==================== Slack ====================
+    ("Slack Token", r"xox[baprs]-[0-9a-zA-Z]{10,48}"),
+    ("Slack Webhook", r"https://hooks\.slack\.com/services/T[a-zA-Z0-9_]{8,10}/B[a-zA-Z0-9_]{8,10}/[a-zA-Z0-9_]{24}"),
+
+    # ==================== Discord ====================
+    ("Discord Webhook", r"https://(?:discord|discordapp)\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+"),
+    ("Discord Bot Token", r"[MN][A-Za-z\d]{23,}\.[\w-]{6}\.[\w-]{27}"),
+
+    # ==================== AI/ML ====================
+    ("OpenAI API Key", r"sk-[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20}"),
+    ("OpenAI API Key v2", r"sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{58,}T3BlbkFJ[A-Za-z0-9_-]{58,}"),
+    ("Anthropic API Key", r"sk-ant-api03-[a-zA-Z0-9_-]{93}AA"),
+    ("Anthropic Admin API Key", r"sk-ant-admin01-[a-zA-Z0-9_-]{93}AA"),
+    ("Perplexity API Key", r"pplx-[a-zA-Z0-9]{48}"),
+
+    # ==================== Payment ====================
+    ("Stripe API Key", r"(?:sk|rk)_live_[0-9a-zA-Z]{24,}"),
+    ("Square Access Token", r"sq0atp-[0-9A-Za-z_-]{22}|EAAAE[a-zA-Z0-9_-]{59}"),
+    ("Square OAuth Secret", r"sq0csp-[0-9A-Za-z_-]{43}"),
+    ("PayPal Braintree Token", r"access_token\$production\$[0-9a-z]{16}\$[0-9a-f]{32}"),
+    ("Shopify Shared Secret", r"shpss_[a-fA-F0-9]{32}"),
+    ("Shopify Access Token", r"shpat_[a-fA-F0-9]{32}"),
+    ("Shopify Custom App Token", r"shpca_[a-fA-F0-9]{32}"),
+    ("Shopify Private App Token", r"shppa_[a-fA-F0-9]{32}"),
+
+    # ==================== Communication ====================
+    ("Twilio API Key", r"SK[0-9a-fA-F]{32}"),
+    ("SendGrid API Key", r"SG\.[a-zA-Z0-9]{22}\.[a-zA-Z0-9_-]{43}"),
+    ("Mailgun API Key", r"key-[0-9a-zA-Z]{32}"),
+    ("MailChimp API Key", r"[0-9a-f]{32}-us[0-9]{1,2}"),
+    ("Telegram Bot API Key", r"[0-9]+:AA[0-9A-Za-z_-]{33}"),
+    ("Microsoft Teams Webhook", r"https://outlook\.office\.com/webhook/[A-Za-z0-9_@-]+/IncomingWebhook/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+"),
+
+    # ==================== Cloud Providers ====================
+    ("Heroku API Key", r"(?i)heroku.{0,20}[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
+    ("Heroku API Key v2", r"HRKU-AA[0-9a-zA-Z_-]{58}"),
+    ("DigitalOcean Access Token", r"doo_v1_[a-f0-9]{64}"),
+    ("DigitalOcean Personal Token", r"dop_v1_[a-f0-9]{64}"),
+    ("DigitalOcean Refresh Token", r"dor_v1_[a-f0-9]{64}"),
+    ("Cloudflare Origin CA Key", r"v1\.0-[a-f0-9]{24}-[a-f0-9]{146}"),
+    ("Alibaba Access Key ID", r"LTAI[a-z0-9]{20}"),
+    ("Alibaba OSS Bucket", r"[a-zA-Z0-9._-]+\.oss-[a-zA-Z0-9._-]+\.aliyuncs\.com"),
+    ("Azure Blob Storage", r"(?i)https?://[a-z0-9]{3,24}\.(?:blob|dfs)\.core\.windows\.net"),
+    ("Google Cloud Storage", r"(?i)(?:https?://storage\.googleapis\.com/[a-z0-9._-]+|gs://[a-z0-9._-]+)"),
+    ("DigitalOcean Spaces", r"(?i)https?://[a-z0-9._-]+\.digitaloceanspaces\.com"),
+
+    # ==================== DevOps/CI ====================
+    ("Artifactory Token", r"\bAKC[a-zA-Z0-9]{10,}"),
+    ("Databricks API Token", r"dapi[a-h0-9]{32}"),
+    ("Snyk API Key", r"(?i)snyk.{0,50}[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
+    ("Dynatrace Token", r"dt0[a-zA-Z][0-9]{2}\.[A-Z0-9]{24}\.[A-Z0-9]{64}"),
+    ("Grafana Service Account Token", r"glsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}"),
+    ("Bugsnag API Key", r"(?i)(?:bs|bugsnag).{0,20}[0-9a-f]{32}"),
+
+    # ==================== Social/OAuth ====================
+    ("Facebook Access Token", r"EAACEdEose0cBA[0-9A-Za-z]+"),
+    ("Facebook Secret Key", r"(?i)(?:facebook|fb).{0,20}['\"][0-9a-f]{32}['\"]"),
+
+    # ==================== Other Services ====================
+    ("Atlassian API Token", r"(?i)(?:atlassian|confluence|jira)[0-9a-z_-]{0,20}['\"]?\s*(?::|=>|=)\s*['\"]?[a-z0-9]{24}"),
+    ("Airtable API Key", r"(?i)airtable[0-9a-z_-]{0,20}['\"]?\s*(?::|=>|=)\s*['\"]?[a-z0-9]{17}"),
+    ("Algolia API Key", r"(?i)algolia[0-9a-z_-]{0,20}['\"]?\s*(?::|=>|=)\s*['\"]?[a-z0-9]{32}"),
+    ("Beamer API Token", r"b_[a-z0-9=_-]{44}"),
+    ("Mapbox Token", r"(?:pk|sk)\.eyJ1Ijoi\w+\.[\w-]*"),
+    ("Postman API Key", r"PMAK-[a-f0-9]{24}-[a-f0-9]{34}"),
+    ("Adobe Client Secret", r"(?i)p8e-[a-z0-9]{32}"),
+    ("Age Secret Key", r"AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}"),
+
+    # ==================== Package Managers ====================
+    ("NPM Token", r"npm_[a-zA-Z0-9]{36}"),
+    ("PyPI Upload Token", r"pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,1000}"),
+    ("Rubygems API Key", r"rubygems_[a-f0-9]{48}"),
+
+    # ==================== Tokens & Keys ====================
+    ("JWT Token", r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*"),
+    ("Bearer Token", r"(?i)bearer\s+[a-zA-Z0-9_.-]{20,}"),
+
+    # ==================== Private Keys ====================
+    ("Private Key", r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----"),
+    ("PGP Private Key", r"-----BEGIN PGP PRIVATE KEY BLOCK-----"),
+
+    # ==================== Hashes ====================
+    ("Bcrypt Hash", r"\$2[aby]?\$[0-9]{2}\$[./A-Za-z0-9]{53}"),
+
+    # ==================== URLs with Credentials ====================
+    ("URL with Credentials", r"[a-zA-Z]+://[^:\s]+:[^@\s]+@[a-zA-Z0-9.-]+"),
+    ("Cloudinary URL", r"cloudinary://[0-9]{15}:[0-9A-Za-z_-]+@[0-9A-Za-z_-]+"),
+
+    # ==================== Generic Patterns ====================
+    ("Generic API Key", r"(?i)(?:api[_-]?key|apikey)['\"]?\s*[:=]\s*['\"][a-zA-Z0-9_-]{16,}['\"]"),
+    ("Generic Secret", r"(?i)(?:secret|password|passwd|pwd)['\"]?\s*[:=]\s*['\"][^'\"]{8,}['\"]"),
+    ("Generic Token", r"(?i)(?:token|auth[_-]?token|access[_-]?token)['\"]?\s*[:=]\s*['\"][a-zA-Z0-9_.-]{16,}['\"]"),
+]
+
+# Compile patterns for better performance
+COMPILED_PATTERNS = [(name, re.compile(pattern)) for name, pattern in SECRET_PATTERNS]
+
+
+@dataclass
+class SecretFinding:
+    """Represents a secret finding from regex scanning."""
+    pattern_name: str
+    file_path: str
+    line_number: int
+    line_content: str
+    match: str
+
+
+def scan_file_for_secrets(file_path: Path) -> list[SecretFinding]:
+    """Scan a single file for secret patterns. Returns list of findings."""
+    findings = []
+    
+    try:
+        content = file_path.read_text(encoding='utf-8', errors='ignore')
+        lines = content.splitlines()
+        
+        for line_num, line in enumerate(lines, 1):
+            for pattern_name, compiled_pattern in COMPILED_PATTERNS:
+                for match in compiled_pattern.finditer(line):
+                    findings.append(SecretFinding(
+                        pattern_name=pattern_name,
+                        file_path=str(file_path),
+                        line_number=line_num,
+                        line_content=line.strip()[:200],  # Truncate long lines
+                        match=match.group()[:100]  # Truncate long matches
+                    ))
+    except Exception:
+        pass  # Skip unreadable files
+    
+    return findings
+
+
+def grep_scan_secrets(args: argparse.Namespace):
+    """
+    Run regex-based secret scanning on all unpacked sources and raw files.
+    Uses ThreadPoolExecutor for parallel execution.
+    Output: grep_secrets_detected.jsonl (one JSON object per line)
+    """
+    
+    logger.info("Starting regex-based secret scanning...")
+    
+    # Collect all scan targets (files only, recurse into directories)
+    scan_files: list[Path] = []
+    
+    # Collect files from unpacked JS sources
+    if OUTPUT_DIR_JSFILES_UNPACKED.exists():
+        for file_path in OUTPUT_DIR_JSFILES_UNPACKED.rglob('*'):
+            if file_path.is_file():
+                # Skip large files (> 1MB)
+                try:
+                    if file_path.stat().st_size <= 1_000_000:
+                        scan_files.append(file_path)
+                except:
+                    pass
+    
+    # Collect files from raw content
+    if OUTPUT_DIR_RAWFILES_CONTENT.exists():
+        for file_path in OUTPUT_DIR_RAWFILES_CONTENT.rglob('*'):
+            if file_path.is_file():
+                try:
+                    if file_path.stat().st_size <= 1_000_000:
+                        scan_files.append(file_path)
+                except:
+                    pass
+    
+    if not scan_files:
+        logger.warning("No files found to scan")
+        return
+    
+    total = len(scan_files)
+    logger.info(f"Found {total} files to scan with {args.grep_jobs} parallel workers")
+    
+    # Output file
+    results_jsonl = Path("grep_secrets_detected.jsonl")
+    results_jsonl.unlink(missing_ok=True)
+    
+    # Aggregate findings
+    all_findings: list[SecretFinding] = []
+    completed = 0
+    
+    # Run scanning in parallel
+    with ThreadPoolExecutor(max_workers=args.grep_jobs) as executor:
+        future_to_file = {
+            executor.submit(scan_file_for_secrets, file_path): file_path 
+            for file_path in scan_files
+        }
+        
+        for future in as_completed(future_to_file):
+            file_path = future_to_file[future]
+            completed += 1
+            
+            try:
+                findings = future.result()
+                if findings:
+                    all_findings.extend(findings)
+                    logger.info(f"[{completed}/{total}] {file_path.name}: {len(findings)} findings")
+            except Exception as e:
+                logger.error(f"[{completed}/{total}] {file_path.name}: {e}")
+    
+    # Write findings to JSONL
+    with results_jsonl.open('w', encoding='utf-8') as f:
+        for finding in all_findings:
+            f.write(json.dumps(asdict(finding)) + '\n')
+    
+    # Summary
+    logger.info("=" * 60)
+    logger.info("Regex secret scan complete")
+    logger.info(f"Files scanned: {total}")
+    logger.info(f"Total findings: {len(all_findings)}")
+    logger.info(f"Results saved to: {results_jsonl}")
+    
+    # Group findings by pattern type
+    pattern_counts = {}
+    for f in all_findings:
+        pattern_counts[f.pattern_name] = pattern_counts.get(f.pattern_name, 0) + 1
+    
+    if pattern_counts:
+        logger.info("Findings by type:")
+        for pattern_name, count in sorted(pattern_counts.items(), key=lambda x: -x[1]):
+            logger.info(f"  {pattern_name}: {count}")
+    logger.info("=" * 60)
 
 
 def get_directory_size(path: Path) -> int:
@@ -289,6 +556,26 @@ def is_duplicated_source(content: str|bytes) -> bool:
     return False
 
 
+def persist_source_content(parsed_original: str, source_path: str, content: str|bytes, content_source: str) -> None:
+    """
+    Persist source content to the output directory.
+    """
+    safe_path = sanitize_source_path(source_path)
+    output_path = OUTPUT_DIR_JSFILES_UNPACKED / (parsed_original.netloc.replace(".", "_") + parsed_original.path.replace("/", "_")).strip("/") / safe_path
+    
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    
+    # Write as text if string, binary if bytes
+    if isinstance(content, str):
+        with output_path.open("w", encoding="utf-8") as f:
+            f.write(content)
+    else:
+        with output_path.open("wb") as f:
+            f.write(content)
+    
+    logger.info(f"Saved {content_source} source: {output_path}")
+
+
 def extract_sources_from_sourcemap(sourcemap_data: dict, original_url: str, headers: dict) -> None:
     """
     Extract and save source files from a sourcemap.
@@ -352,26 +639,14 @@ def extract_sources_from_sourcemap(sourcemap_data: dict, original_url: str, head
         if content is None:
             logger.info(f"No fetched content for {source_path}")
             continue
-
-        try:
-            safe_path = sanitize_source_path(source_path)
-            output_path = OUTPUT_DIR_JSFILES_UNPACKED / (parsed_original.netloc.replace(".", "_") + parsed_original.path.replace("/", "_")).strip("/") / safe_path
-            
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            
-            # Write as text if string, binary if bytes
-            if isinstance(content, str):
-                with output_path.open("w", encoding="utf-8") as f:
-                    f.write(content)
-            else:
-                with output_path.open("wb") as f:
-                    f.write(content)
-            
-            logger.info(f"Saved {content_source} source: {output_path}")
-            
-        except Exception as e:
-            logger.error(f"Error saving source {source_path}: {e}")
-
+        
+        if args.semgrep:
+            try:
+                persist_source_content(parsed_original, source_path, content, content_source)
+            except Exception as e:
+                logger.error(f"Error saving source {source_path}: {e}")
+        # else :
+        # yield content and all necessary metadata suc that simple grrep can scan it. ideally yield a structure that holds a number of sources that can be scanned simultaneously, hence matchin the configuered number of threads 
 
 def process_sourcemap_if_new(map_url: str, sourcemap_data: dict, headers: dict) -> bool:
     """
@@ -396,7 +671,7 @@ def ensure_output_dir():
     OUTPUT_DIR_JSFILES_UNPACKED.mkdir(parents=True, exist_ok=True)
 
 
-def fetch_and_save_content(url: str, headers: dict = {}):
+def fetch_content(url: str, headers: dict = {}):
     logger.info(f"Fetching: {url}")
 
     try:
@@ -459,11 +734,6 @@ def fetch_and_save_content(url: str, headers: dict = {}):
     except Exception as e:
         logger.error(f"Unexpected error for {url}: {e}")
 
-def iter_scan_targets():
-    """Yield all files/dirs to scan."""
-    yield from OUTPUT_DIR_RAWFILES_CONTENT.iterdir()
-    yield from OUTPUT_DIR_JSFILES_UNPACKED.iterdir()
-
 
 def check_semgrep_installation() -> bool:
     """
@@ -474,28 +744,8 @@ def check_semgrep_installation() -> bool:
         logger.error("Semgrep is not installed or not found in PATH")
         logger.error("Install semgrep: pip install semgrep or brew install semgrep")
         return False
-    
-    # Check semgrep version
-    try:
-        result = subprocess.run(
-            ['semgrep', '--version'],
-            capture_output=True,
-            text=True,
-            timeout=5
-        )
-        if result.returncode == 0:
-            version = result.stdout.strip()
-            logger.info(f"Semgrep found: {version}")
-            return True
-        else:
-            logger.error("Semgrep command failed")
-            return False
-    except subprocess.TimeoutExpired:
-        logger.error("Semgrep version check timed out")
-        return False
-    except Exception as e:
-        logger.error(f"Error checking semgrep: {e}")
-        return False
+
+    return True
 
 
 def check_semgrep_login() -> bool:
@@ -567,28 +817,23 @@ def semgrep_secrets_scan_content(args: argparse.Namespace):
     # 1. Loop over each target from file
     # 2. Run semgrep, pipe to jq to extract .results[] as compact JSONL
     # 3. Append to results file (JSONL format - one JSON object per line)
-    shell_script = f"""
+    home_dir = str(Path.home())
+    results_file = str(results_jsonl.resolve())
+    targets_path = str(targets_file.resolve())
+    
+    shell_script = f'''
 set -e
 count=0
-total=$(wc -l < "{targets_file}" | tr -d ' ')
+total=$(wc -l < "{targets_path}" | tr -d ' ')
 
 while IFS= read -r target; do
     count=$((count + 1))
     echo "[semgrep] [$count/$total] Scanning: $target"
     
-    semgrep scan \\
-        --config=p/secrets \\
-        --no-git-ignore \\
-        --scan-unknown-extensions \\
-        --max-target-bytes={args.semgrep_max_file_size} \\
-        --timeout=90 \\
-        --config="{Path.home()}/.semgrep/general_secrets_rules/" \\
-        --json \\
-        "$target" 2>/dev/null | jq -c '.results[]' >> "{results_jsonl}" || true
+    semgrep scan --config=p/secrets --no-git-ignore --max-target-bytes={args.semgrep_max_file_size} --timeout=90 --config="{home_dir}/.semgrep/general_secrets_rules/" --json -- "$target" 2>/dev/null | jq -c '.results[]' >> "{results_file}" || true
         
-done < "{targets_file}"
-
-"""
+done < "{targets_path}"
+'''
     
     try:
         result = subprocess.run(
@@ -621,13 +866,6 @@ done < "{targets_file}"
         targets_file.unlink(missing_ok=True)
 
 def main():
-    # Check semgrep installation and login status
-    if not check_semgrep_installation():
-        logger.error("Semgrep is required for secret scanning. Exiting.")
-        sys.exit(1)
-    
-    # Check login (warning only, not fatal)
-    check_semgrep_login()
 
     parser = argparse.ArgumentParser(
         description="Download remote web files listed in a file"
@@ -638,6 +876,13 @@ def main():
         "--input",
         required=True,
         help="Absolute path to file containing URLs (one per line)",
+    )
+
+    parser.add_argument(
+        "-s",
+        "--semgrep",
+        help='Scan or secrets with semgrep, requires local cli module. For platform rules, login is required. Default False',
+        default=False,
     )
 
     parser.add_argument(
@@ -667,8 +912,24 @@ def main():
         default=True,
     )
 
+    parser.add_argument(
+        "-gj",
+        "--grep-jobs",
+        type=int,
+        help='Number of parallel workers for regex scanning. Default 10.',
+        default=10,
+    )
+
     global args
     args = parser.parse_args()
+    
+    # Check semgrep installation and login status
+    if args.semgrep and not check_semgrep_installation():
+        logger.error("Semgrep is required for secret scanning. Exiting.")
+        sys.exit(1)
+    
+    # Check login (warning only, not fatal)
+    # check_semgrep_login()
 
     input_path = Path(args.input).expanduser().resolve()
 
@@ -693,7 +954,7 @@ def main():
         start_time = time.time()
 
         for url in urls:
-            fetch_and_save_content(url, headers)
+            fetch_content(url, headers)
 
         # Calculate elapsed time
         elapsed_time = time.time() - start_time
@@ -715,9 +976,12 @@ def main():
         logger.info(f"Total size: {(raw_size + unpacked_size) / 1024 / 1024:.2f} MB")
         logger.info("=" * 60)
 
-    # semgrep_secrets_scan_content(args)
+    if args.semgrep:
+        semgrep_secrets_scan_content()
 
-    # logger.info(f"semgrep secrets scan completed")
+    grep_scan_secrets()
+
+    logger.info("secrets scan completed")
 
 
 if __name__ == "__main__":
