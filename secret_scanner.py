@@ -78,9 +78,6 @@ _processed_sourcemaps = set()
 # Track content hashes to avoid saving duplicate files
 _content_hashes = set()
 
-# Counters for skipped duplicates
-_skipped_duplicate_sources = 0
-_skipped_duplicate_maps = 0
 
 
 # ============================================================================
@@ -102,6 +99,7 @@ SECRET_PATTERNS = [
     # ==================== Google ====================
     ("Google API Key", r"AIza[0-9A-Za-z_-]{35}"),
     ("Google OAuth Access Token", r"ya29\.[0-9A-Za-z_-]+"),
+    ("Google OAuth URL", r"[0-9]+-[0-9A-Za-z_]{32}\.apps\.googleusercontent\.com"),
     ("Google GCP Service Account", r'"type":\s*"service_account"'),
     ("Firebase Database", r"[a-z0-9.-]+\.firebaseio\.com|[a-z0-9.-]+\.firebaseapp\.com"),
 
@@ -258,12 +256,76 @@ def scan_content_for_secrets(item: ContentItem) -> list[SecretFinding]:
     return findings
 
 
+class SecretsCollector:
+    """Collects secret findings, deduplicates, and persists to file."""
+    
+    def __init__(self, output_path: Path = None):
+        self.output_path = output_path or Path("grep_secrets_detected.jsonl")
+        self.findings: list[SecretFinding] = []
+        self._seen_hashes: set[str] = set()
+    
+    def _hash_finding(self, finding: SecretFinding) -> str:
+        """Create hash for deduplication based on pattern + match content."""
+        key = f"{finding.pattern_name}:{finding.match}"
+        return hashlib.md5(key.encode()).hexdigest()
+    
+    def add(self, finding: SecretFinding) -> bool:
+        """Add finding if not duplicate. Returns True if added."""
+        h = self._hash_finding(finding)
+        if h in self._seen_hashes:
+            return False
+        self._seen_hashes.add(h)
+        self.findings.append(finding)
+        return True
+    
+    def add_all(self, findings: list[SecretFinding]) -> int:
+        """Add multiple findings. Returns count of new (non-duplicate) findings."""
+        added = 0
+        for f in findings:
+            if self.add(f):
+                added += 1
+        return added
+    
+    def persist(self):
+        """Write all findings to JSONL file."""
+        self.output_path.unlink(missing_ok=True)
+        with self.output_path.open('w', encoding='utf-8') as f:
+            for finding in self.findings:
+                f.write(json.dumps(asdict(finding)) + '\n')
+        
+        # Log summary
+        logger.info("=" * 60)
+        logger.info("Regex secret scan complete")
+        logger.info(f"Unique findings: {len(self.findings)}")
+        logger.info(f"Duplicates filtered: {len(self._seen_hashes) - len(self.findings)}")
+        logger.info(f"Results saved to: {self.output_path}")
+        
+        # Group by pattern type
+        pattern_counts: dict[str, int] = {}
+        for f in self.findings:
+            pattern_counts[f.pattern_name] = pattern_counts.get(f.pattern_name, 0) + 1
+        
+        if pattern_counts:
+            logger.info("Findings by type:")
+            for name, count in sorted(pattern_counts.items(), key=lambda x: -x[1]):
+                logger.info(f"  {name}: {count}")
+        logger.info("=" * 60)
+
+
+# Global collector instance
+_secrets_collector = SecretsCollector()
+
+
 def grep_scan_secrets(item: ContentItem) -> list[SecretFinding]:
     """
-    Scan a single ContentItem for secrets using regex patterns.
-    Returns list of findings.
+    Scan a ContentItem for secrets and add to global collector.
+    Returns list of findings (including duplicates for caller reference).
     """
-    return scan_content_for_secrets(item)
+    findings = scan_content_for_secrets(item)
+    added = _secrets_collector.add_all(findings)
+    if added > 0:
+        logger.debug(f"Found {added} secrets in {item.identifier}")
+    return findings
 
 
 def get_directory_size(path: Path) -> int:
@@ -403,15 +465,6 @@ def fetch_sourcemap(map_url: str, headers: dict) -> dict | None:
         # Parse JSON
         sourcemap_data = json.loads(resp.content)
         
-        # # Save to file
-        # parsed_url = urlparse(map_url)
-        # filename = filename_from_url(parsed_url)
-        # output_path = OUTPUT_DIR_JSFILES_SOURCEMAPS / filename
-        
-        # with output_path.open("w", encoding="utf-8") as f:
-        #     json.dump(sourcemap_data, f, indent=2)
-        
-        # logger.info(f"Sourcemap saved to {output_path}")
         return sourcemap_data
         
     except json.JSONDecodeError as e:
@@ -454,7 +507,6 @@ def is_duplicated_source(content: str|bytes) -> bool:
     Returns True if duplicate (hash already exists), False if new content.
     Automatically adds new content hash to the tracking set.
     """
-    global _skipped_duplicate_sources
     
     # Convert string to bytes if needed
     if isinstance(content, str):
@@ -467,7 +519,6 @@ def is_duplicated_source(content: str|bytes) -> bool:
     
     # Check if hash already exists
     if content_hash in _content_hashes:
-        _skipped_duplicate_sources += 1
         return True
     
     # Add new hash to set
@@ -493,78 +544,113 @@ def persist_source_content(parsed_original: str, source_path: str, content: str|
             f.write(content)
 
 
-def filter_sources(sources: list[str]) -> list[str]:
+@dataclass
+class SourceEntry:
+    """Intermediate structure for source processing."""
+    path: str
+    content: str | bytes | None
+    source_type: str  # 'embedded', 'fetched', 'missing'
 
-    return [source_path for source_path in sources if not is_noise(source_path)]
 
+def build_source_entries(sourcemap_data: dict) -> list[SourceEntry]:
+    """
+    Map sources to their content by index.
+    Returns list of SourceEntry with embedded content or None.
+    """
+    sources = sourcemap_data.get('sources', [])
+    sources_content = sourcemap_data.get('sourcesContent', [])
+    
+    entries = []
+    for i, path in enumerate(sources):
+        if i < len(sources_content) and sources_content[i] is not None:
+            entries.append(SourceEntry(path=path, content=sources_content[i], source_type='embedded'))
+        else:
+            entries.append(SourceEntry(path=path, content=None, source_type='missing'))
+    
+    return entries
+
+
+def filter_source_entries(entries: list[SourceEntry]) -> list[SourceEntry]:
+    """Filter out noise paths from source entries."""
+    return [e for e in entries if not is_noise(e.path)]
+
+
+def fetch_missing_content(entry: SourceEntry, base_url: str, headers: dict) -> SourceEntry:
+    """Fetch content for entries without embedded content."""
+    if entry.content is not None:
+        return entry
+    
+    try:
+        if entry.path.startswith('http://') or entry.path.startswith('https://'):
+            source_url = entry.path
+        elif entry.path.startswith('webpack://'):
+            cleaned = re.sub(r'^webpack://[^/]*/', '', entry.path)
+            source_url = urljoin(base_url + '/', cleaned)
+        else:
+            source_url = urljoin(base_url + '/', entry.path.lstrip('/'))
+        
+        logger.info(f"Fetching source: {source_url}")
+        resp = requests.get(source_url, headers=headers, timeout=10)
+        
+        if resp.ok:
+            return SourceEntry(path=entry.path, content=resp.content, source_type='fetched')
+        else:
+            logger.warning(f"Failed to fetch {source_url}: HTTP {resp.status_code}")
+    except Exception as e:
+        logger.error(f"Error fetching {entry.path}: {e}")
+    
+    return entry  # Return unchanged (content still None)
 
 
 def yield_sources_from_sourcemap(sourcemap_data: dict, original_url: str, headers: dict):
     """
     Generator that yields ContentItem for each source in a sourcemap.
-    Handles both embedded sourcesContent and remote source fetching.
-    Filters noise and deduplicates content.
     
-    Yields:
-        ContentItem with identifier, content (as string), and source_type
+    Pipeline:
+    1. Map sources to content by index
+    2. Filter noise paths
+    3. Fetch missing content
+    4. Filter duplicates
+    5. Yield ContentItem
     """
-    sources = sourcemap_data.get('sources', [])
-    sources_content = sourcemap_data.get('sourcesContent', [])
+    parsed_original = urlparse(original_url)
+    base_url = f"{parsed_original.scheme}://{parsed_original.netloc}"
     
-    sources = filter_sources(sources)
+    # Step 1: Build source entries (map path -> content by index)
+    entries = build_source_entries(sourcemap_data)
     
-    if not sources:
+    if not entries:
         logger.warning("No sources found in sourcemap")
         return
     
-    logger.debug(f"Processing {len(sources)} source files from sourcemap")
+    # Step 2: Filter noise paths
+    entries = filter_source_entries(entries)
+    logger.info(f"Processing {len(entries)} source files from sourcemap (after noise filter)")
     
-    for i, source_path in enumerate(sources):
-        content = None
+    # Step 3 & 4 & 5: Fetch, dedupe, yield
+    for entry in entries:
+        # Fetch if missing
+        entry = fetch_missing_content(entry, base_url, headers)
         
-        # Try embedded content first
-        if i < len(sources_content) and sources_content[i] is not None:
-            content = sources_content[i]
-        else:
-            # Fetch from URL
-            try:
-                parsed_original = urlparse(original_url)
-                base_url = f"{parsed_original.scheme}://{parsed_original.netloc}"
-                if source_path.startswith('http://') or source_path.startswith('https://'):
-                    source_url = source_path
-                elif source_path.startswith('webpack://'):
-                    cleaned = re.sub(r'^webpack://[^/]*/', '', source_path)
-                    source_url = urljoin(base_url + '/', cleaned)
-                else:
-                    source_url = urljoin(base_url + '/', source_path.lstrip('/'))
-                
-                logger.info(f"Fetching source: {source_url}")
-                resp = requests.get(source_url, headers=headers, timeout=10)
-                
-                if resp.ok:
-                    content = resp.content
-                else:
-                    logger.warning(f"Failed to fetch {source_url}: HTTP {resp.status_code}")
-            except Exception as e:
-                logger.error(f"Error fetching {source_path}: {e}")
-        
-        if content is None:
+        # Skip if no content
+        if entry.content is None:
+            logger.debug(f"No content for {entry.path}")
             continue
         
-        if is_duplicated_source(content) and args.skip_sources_duplicates:
-            logger.info(f"Skipping duplicate: {source_path}")
+        # Check duplicate
+        if is_duplicated_source(entry.content) and args.skip_sources_duplicates:
+            logger.info(f"Skipping duplicate: {entry.path}")
             continue
         
-        # Convert bytes to string
-        if isinstance(content, bytes):
-            content = content.decode('utf-8', errors='ignore')
         
-        identifier = f"{parsed_original.netloc}{parsed_original.path}::{source_path}"
-        yield ContentItem(
-            identifier=identifier,
-            content=content
-        )
+        identifier = f"{parsed_original.netloc}{parsed_original.path}::{entry.path}"
+        yield ContentItem(identifier=identifier, content=bytes_to_string(entry.content))
 
+def bytes_to_string(content: bytes|str) -> str:
+    # Convert bytes to string
+    if isinstance(content, bytes):
+        content = content.decode('utf-8', errors='ignore')
+    return content
 
 def persist_sources_from_sourcemap(sourcemap_data: dict, original_url: str, headers: dict) -> None:
     """
@@ -605,11 +691,6 @@ def fetch_content(url: str, headers: dict = {}):
         filename = filename_from_url(parsed_url)
         output_path = OUTPUT_DIR_RAWFILES_CONTENT / filename
 
-        with output_path.open("wb") as f:
-            f.write(resp.content)
-
-        logger.info(f"Saved to {output_path}")
-
         # Process sourcemaps for .map and .js files
         if parsed_url.path.endswith(".map"):
             logger.info(f"Direct sourcemap file detected: {url}")
@@ -619,7 +700,6 @@ def fetch_content(url: str, headers: dict = {}):
                     _processed_sourcemaps.add(map_url)
                     map_url = url
                 elif map_data:
-                    _skipped_duplicate_maps += 1
                     logger.info(f"Skipping duplicate sourcemap: {url}")
                     return
             except json.JSONDecodeError as e:
@@ -634,10 +714,10 @@ def fetch_content(url: str, headers: dict = {}):
             if map_url:
                 logger.info(f"Found sourceMappingURL: {map_url}")
                 map_data = fetch_sourcemap(map_url, headers)
-                if map_data and not map_url in _processed_sourcemaps:
+                if map_data and not (map_url in _processed_sourcemaps):
                     _processed_sourcemaps.add(map_url)
+
                 elif map_data:
-                    _skipped_duplicate_maps += 1
                     logger.info(f"Skipping duplicate sourcemap: {map_url}")
                     return
             else:
@@ -647,19 +727,25 @@ def fetch_content(url: str, headers: dict = {}):
                 map_data = fetch_sourcemap(map_url, headers)
                 if map_data and not map_url in _processed_sourcemaps:
                     _processed_sourcemaps.add(map_url)
+
                 elif map_data:
-                    _skipped_duplicate_maps += 1
                     logger.info(f"Skipping duplicate sourcemap: {map_url}")
                     return
         else:
-            logger.info(f"Skipping non-js/map file: {url}")
+            logger.info(f"Skipping source fetching for non-js/map file: {url}")
             return
 
+        # Persist content if semgrep is enabled
         if args.semgrep:
+            with output_path.open("wb") as f:
+                f.write(resp.content)
+            logger.info(f"Saved to {output_path}")
             persist_sources_from_sourcemap(map_data, map_url, headers)
         else:
             for source in yield_sources_from_sourcemap(map_data, map_url, headers):
                 grep_scan_secrets(source)
+            # Scan raw file with grep
+            grep_scan_secrets(ContentItem(identifier=url, content=bytes_to_string(resp.content)))
 
     except requests.HTTPError as e:
         logger.error(f"HTTP error: {e}")
@@ -832,7 +918,7 @@ def main():
 
     parser.add_argument(
         "-scf",
-        "--skip-content-persistance",
+        "--skip-content-fetching",
         help='Skip content fetching and only scan semgrep rules',
         default=False,
     )
@@ -878,7 +964,7 @@ def main():
         logger.error(f"Failed to read input file: {e}")
         sys.exit(1)
 
-    if not args.skip_content_persistance:
+    if not args.skip_content_fetching:
 
         headers = parse_headers(args.headers)
         
@@ -902,10 +988,6 @@ def main():
         logger.info("Fetching completed - Summary")
         logger.info("=" * 60)
         logger.info(f"Time taken: {elapsed_time:.2f} seconds")
-        logger.info(f"Duplicated sources skipped: {_skipped_duplicate_sources}")
-        logger.info(f"Duplicated sourcemaps skipped: {_skipped_duplicate_maps}")
-        logger.info(f"Unique sources saved: {len(_content_hashes)}")
-        logger.info(f"Unique sourcemaps processed: {len(_processed_sourcemaps)}")
         
         # Log directory sizes (in MB)
         if args.semgrep:
@@ -918,9 +1000,11 @@ def main():
 
     if args.semgrep:
         semgrep_secrets_scan_content()
+    else:
+        # Persist grep findings collected during fetch
+        _secrets_collector.persist()
 
-
-    logger.info("secrets scan completed")
+    logger.info("Scan completed")
 
 
 if __name__ == "__main__":
