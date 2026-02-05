@@ -232,119 +232,38 @@ class SecretFinding:
     match: str
 
 
-def scan_file_for_secrets(file_path: Path) -> list[SecretFinding]:
-    """Scan a single file for secret patterns. Returns list of findings."""
+@dataclass
+class ContentItem:
+    """Represents content to be scanned (either from file or in-memory)."""
+    identifier: str  # URL or file path
+    content: str
+
+
+def scan_content_for_secrets(item: ContentItem) -> list[SecretFinding]:
+    """Scan a ContentItem for secret patterns. Returns list of findings."""
     findings = []
+    lines = item.content.splitlines()
     
-    try:
-        content = file_path.read_text(encoding='utf-8', errors='ignore')
-        lines = content.splitlines()
-        
-        for line_num, line in enumerate(lines, 1):
-            for pattern_name, compiled_pattern in COMPILED_PATTERNS:
-                for match in compiled_pattern.finditer(line):
-                    findings.append(SecretFinding(
-                        pattern_name=pattern_name,
-                        file_path=str(file_path),
-                        line_number=line_num,
-                        line_content=line.strip()[:200],  # Truncate long lines
-                        match=match.group()[:100]  # Truncate long matches
-                    ))
-    except Exception:
-        pass  # Skip unreadable files
+    for line_num, line in enumerate(lines, 1):
+        for pattern_name, compiled_pattern in COMPILED_PATTERNS:
+            for match in compiled_pattern.finditer(line):
+                findings.append(SecretFinding(
+                    pattern_name=pattern_name,
+                    file_path=item.identifier,
+                    line_number=line_num,
+                    line_content=line.strip()[:200],
+                    match=match.group()[:100]
+                ))
     
     return findings
 
 
-def grep_scan_secrets(args: argparse.Namespace):
+def grep_scan_secrets(item: ContentItem) -> list[SecretFinding]:
     """
-    Run regex-based secret scanning on all unpacked sources and raw files.
-    Uses ThreadPoolExecutor for parallel execution.
-    Output: grep_secrets_detected.jsonl (one JSON object per line)
+    Scan a single ContentItem for secrets using regex patterns.
+    Returns list of findings.
     """
-    
-    logger.info("Starting regex-based secret scanning...")
-    
-    # Collect all scan targets (files only, recurse into directories)
-    scan_files: list[Path] = []
-    
-    # Collect files from unpacked JS sources
-    if OUTPUT_DIR_JSFILES_UNPACKED.exists():
-        for file_path in OUTPUT_DIR_JSFILES_UNPACKED.rglob('*'):
-            if file_path.is_file():
-                # Skip large files (> 1MB)
-                try:
-                    if file_path.stat().st_size <= 1_000_000:
-                        scan_files.append(file_path)
-                except:
-                    pass
-    
-    # Collect files from raw content
-    if OUTPUT_DIR_RAWFILES_CONTENT.exists():
-        for file_path in OUTPUT_DIR_RAWFILES_CONTENT.rglob('*'):
-            if file_path.is_file():
-                try:
-                    if file_path.stat().st_size <= 1_000_000:
-                        scan_files.append(file_path)
-                except:
-                    pass
-    
-    if not scan_files:
-        logger.warning("No files found to scan")
-        return
-    
-    total = len(scan_files)
-    logger.info(f"Found {total} files to scan with {args.grep_jobs} parallel workers")
-    
-    # Output file
-    results_jsonl = Path("grep_secrets_detected.jsonl")
-    results_jsonl.unlink(missing_ok=True)
-    
-    # Aggregate findings
-    all_findings: list[SecretFinding] = []
-    completed = 0
-    
-    # Run scanning in parallel
-    with ThreadPoolExecutor(max_workers=args.grep_jobs) as executor:
-        future_to_file = {
-            executor.submit(scan_file_for_secrets, file_path): file_path 
-            for file_path in scan_files
-        }
-        
-        for future in as_completed(future_to_file):
-            file_path = future_to_file[future]
-            completed += 1
-            
-            try:
-                findings = future.result()
-                if findings:
-                    all_findings.extend(findings)
-                    logger.info(f"[{completed}/{total}] {file_path.name}: {len(findings)} findings")
-            except Exception as e:
-                logger.error(f"[{completed}/{total}] {file_path.name}: {e}")
-    
-    # Write findings to JSONL
-    with results_jsonl.open('w', encoding='utf-8') as f:
-        for finding in all_findings:
-            f.write(json.dumps(asdict(finding)) + '\n')
-    
-    # Summary
-    logger.info("=" * 60)
-    logger.info("Regex secret scan complete")
-    logger.info(f"Files scanned: {total}")
-    logger.info(f"Total findings: {len(all_findings)}")
-    logger.info(f"Results saved to: {results_jsonl}")
-    
-    # Group findings by pattern type
-    pattern_counts = {}
-    for f in all_findings:
-        pattern_counts[f.pattern_name] = pattern_counts.get(f.pattern_name, 0) + 1
-    
-    if pattern_counts:
-        logger.info("Findings by type:")
-        for pattern_name, count in sorted(pattern_counts.items(), key=lambda x: -x[1]):
-            logger.info(f"  {pattern_name}: {count}")
-    logger.info("=" * 60)
+    return scan_content_for_secrets(item)
 
 
 def get_directory_size(path: Path) -> int:
@@ -556,7 +475,7 @@ def is_duplicated_source(content: str|bytes) -> bool:
     return False
 
 
-def persist_source_content(parsed_original: str, source_path: str, content: str|bytes, content_source: str) -> None:
+def persist_source_content(parsed_original: str, source_path: str, content: str|bytes) -> None:
     """
     Persist source content to the output directory.
     """
@@ -572,47 +491,45 @@ def persist_source_content(parsed_original: str, source_path: str, content: str|
     else:
         with output_path.open("wb") as f:
             f.write(content)
-    
-    logger.info(f"Saved {content_source} source: {output_path}")
 
 
-def extract_sources_from_sourcemap(sourcemap_data: dict, original_url: str, headers: dict) -> None:
+def filter_sources(sources: list[str]) -> list[str]:
+
+    return [source_path for source_path in sources if not is_noise(source_path)]
+
+
+
+def yield_sources_from_sourcemap(sourcemap_data: dict, original_url: str, headers: dict):
     """
-    Extract and save source files from a sourcemap.
+    Generator that yields ContentItem for each source in a sourcemap.
     Handles both embedded sourcesContent and remote source fetching.
-    For each source, saves embedded content if available, otherwise attempts to fetch from URL.
+    Filters noise and deduplicates content.
+    
+    Yields:
+        ContentItem with identifier, content (as string), and source_type
     """
     sources = sourcemap_data.get('sources', [])
     sources_content = sourcemap_data.get('sourcesContent', [])
+    
+    sources = filter_sources(sources)
     
     if not sources:
         logger.warning("No sources found in sourcemap")
         return
     
-    logger.info(f"Processing {len(sources)} source files from sourcemap")
+    logger.debug(f"Processing {len(sources)} source files from sourcemap")
     
-    # Prepare base URL for fetching remote sources
-    parsed_original = urlparse(original_url)
-    base_url = f"{parsed_original.scheme}://{parsed_original.netloc}"
-    
-    # Process each source by index
     for i, source_path in enumerate(sources):
-        # Filter out third-party dependencies and non-essential files
-        if is_noise(source_path):
-            logger.info(f"Skipping filtered source: {source_path}")
-            continue
-        
         content = None
-        content_source = None
         
-        # Try to get content from sourcesContent first
+        # Try embedded content first
         if i < len(sources_content) and sources_content[i] is not None:
             content = sources_content[i]
-            content_source = "embedded"
         else:
-            # No embedded content, try to fetch from URL
+            # Fetch from URL
             try:
-                # Reconstruct URL using multiple strategies
+                parsed_original = urlparse(original_url)
+                base_url = f"{parsed_original.scheme}://{parsed_original.netloc}"
                 if source_path.startswith('http://') or source_path.startswith('https://'):
                     source_url = source_path
                 elif source_path.startswith('webpack://'):
@@ -621,58 +538,58 @@ def extract_sources_from_sourcemap(sourcemap_data: dict, original_url: str, head
                 else:
                     source_url = urljoin(base_url + '/', source_path.lstrip('/'))
                 
-                logger.info(f"Attempting to fetch source: {source_url}")
+                logger.info(f"Fetching source: {source_url}")
                 resp = requests.get(source_url, headers=headers, timeout=10)
                 
                 if resp.ok:
                     content = resp.content
-                    content_source = "fetched"
                 else:
-                    logger.warning(f"Failed to fetch source {source_url}: HTTP {resp.status_code}")
-                    
+                    logger.warning(f"Failed to fetch {source_url}: HTTP {resp.status_code}")
             except Exception as e:
-                logger.error(f"Error fetching source {source_path}: {e}")
+                logger.error(f"Error fetching {source_path}: {e}")
         
-        if is_duplicated_source(content) and not args.skip_sources_duplicates:
-            logger.info(f"Skipping duplicated source with path {source_path} of {parsed_original.netloc + parsed_original.path}")
-            continue
         if content is None:
-            logger.info(f"No fetched content for {source_path}")
             continue
         
-        if args.semgrep:
-            try:
-                persist_source_content(parsed_original, source_path, content, content_source)
-            except Exception as e:
-                logger.error(f"Error saving source {source_path}: {e}")
-        # else :
-        # yield content and all necessary metadata suc that simple grrep can scan it. ideally yield a structure that holds a number of sources that can be scanned simultaneously, hence matchin the configuered number of threads 
+        if is_duplicated_source(content) and args.skip_sources_duplicates:
+            logger.info(f"Skipping duplicate: {source_path}")
+            continue
+        
+        # Convert bytes to string
+        if isinstance(content, bytes):
+            content = content.decode('utf-8', errors='ignore')
+        
+        identifier = f"{parsed_original.netloc}{parsed_original.path}::{source_path}"
+        yield ContentItem(
+            identifier=identifier,
+            content=content
+        )
 
-def process_sourcemap_if_new(map_url: str, sourcemap_data: dict, headers: dict) -> bool:
-    """
-    Process a sourcemap only if it hasn't been processed before.
-    Returns True if processed, False if it was a duplicate.
-    """
-    global _skipped_duplicate_maps
-    
-    if map_url in _processed_sourcemaps:
-        _skipped_duplicate_maps += 1
-        logger.info(f"Skipping duplicate sourcemap: {map_url}")
-        return False
-    
-    _processed_sourcemaps.add(map_url)
-    extract_sources_from_sourcemap(sourcemap_data, map_url, headers)
-    return True
 
+def persist_sources_from_sourcemap(sourcemap_data: dict, original_url: str, headers: dict) -> None:
+    """
+    Extract and save source files from a sourcemap to disk.
+    Consumes the yield_sources_from_sourcemap generator.
+    """
+    parsed_original = urlparse(original_url)
+    
+    for item in yield_sources_from_sourcemap(sourcemap_data, original_url, headers):
+        try:
+            # Extract source_path from identifier
+            source_path = item.identifier.split("::", 1)[1] if "::" in item.identifier else item.identifier
+            persist_source_content(parsed_original, source_path, item.content)
+        except Exception as e:
+            logger.error(f"Error saving {item.identifier}: {e}")
 
 def ensure_output_dir():
     OUTPUT_DIR_RAWFILES_CONTENT.mkdir(parents=True, exist_ok=True)
-    #OUTPUT_DIR_JSFILES_SOURCEMAPS.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR_JSFILES_UNPACKED.mkdir(parents=True, exist_ok=True)
 
 
 def fetch_content(url: str, headers: dict = {}):
     logger.info(f"Fetching: {url}")
+    map_data = None
+    map_url = None
 
     try:
         resp = requests.get(url, headers=headers, timeout=15)
@@ -697,8 +614,14 @@ def fetch_content(url: str, headers: dict = {}):
         if parsed_url.path.endswith(".map"):
             logger.info(f"Direct sourcemap file detected: {url}")
             try:
-                sourcemap_data = json.loads(resp.content)
-                process_sourcemap_if_new(url, sourcemap_data, headers)
+                map_data = json.loads(resp.content)
+                if map_data and not map_url in _processed_sourcemaps:
+                    _processed_sourcemaps.add(map_url)
+                    map_url = url
+                elif map_data:
+                    _skipped_duplicate_maps += 1
+                    logger.info(f"Skipping duplicate sourcemap: {url}")
+                    return
             except json.JSONDecodeError as e:
                 logger.error(f"Failed to parse sourcemap JSON: {e}")
                 
@@ -711,16 +634,32 @@ def fetch_content(url: str, headers: dict = {}):
             if map_url:
                 logger.info(f"Found sourceMappingURL: {map_url}")
                 map_data = fetch_sourcemap(map_url, headers)
-                if map_data:
-                    process_sourcemap_if_new(map_url, map_data, headers)
+                if map_data and not map_url in _processed_sourcemaps:
+                    _processed_sourcemaps.add(map_url)
+                elif map_data:
+                    _skipped_duplicate_maps += 1
+                    logger.info(f"Skipping duplicate sourcemap: {map_url}")
+                    return
             else:
                 # Try postfixing .map to the URL
                 map_url = url + ".map"
                 logger.info(f"No sourceMappingURL found, trying {map_url}")
                 map_data = fetch_sourcemap(map_url, headers)
-                if map_data:
-                    process_sourcemap_if_new(map_url, map_data, headers) 
-            
+                if map_data and not map_url in _processed_sourcemaps:
+                    _processed_sourcemaps.add(map_url)
+                elif map_data:
+                    _skipped_duplicate_maps += 1
+                    logger.info(f"Skipping duplicate sourcemap: {map_url}")
+                    return
+        else:
+            logger.info(f"Skipping non-js/map file: {url}")
+            return
+
+        if args.semgrep:
+            persist_sources_from_sourcemap(map_data, map_url, headers)
+        else:
+            for source in yield_sources_from_sourcemap(map_data, map_url, headers):
+                grep_scan_secrets(source)
 
     except requests.HTTPError as e:
         logger.error(f"HTTP error: {e}")
@@ -893,7 +832,7 @@ def main():
 
     parser.add_argument(
         "-scf",
-        "--skip-content-fetch",
+        "--skip-content-persistance",
         help='Skip content fetching and only scan semgrep rules',
         default=False,
     )
@@ -939,16 +878,16 @@ def main():
         logger.error(f"Failed to read input file: {e}")
         sys.exit(1)
 
-    if not args.skip_content_fetch:
+    if not args.skip_content_persistance:
 
         headers = parse_headers(args.headers)
-
-        ensure_output_dir()
+        
+        if args.semgrep:
+            ensure_output_dir()
+            logger.info(f"Output directory for all files content: {OUTPUT_DIR_RAWFILES_CONTENT.resolve()}")
+            logger.info(f"Output directory for js files unpacked: {OUTPUT_DIR_JSFILES_UNPACKED.resolve()}")
 
         logger.info(f"Loaded {len(urls)} URLs")
-        logger.info(f"Output directory for all files content: {OUTPUT_DIR_RAWFILES_CONTENT.resolve()}")
-        # logger.info(f"Output directory for js files sourcemaps: {OUTPUT_DIR_JSFILES_SOURCEMAPS.resolve()}")
-        logger.info(f"Output directory for js files unpacked: {OUTPUT_DIR_JSFILES_UNPACKED.resolve()}")
 
         # Start timing
         start_time = time.time()
@@ -969,17 +908,17 @@ def main():
         logger.info(f"Unique sourcemaps processed: {len(_processed_sourcemaps)}")
         
         # Log directory sizes (in MB)
-        raw_size = get_directory_size(OUTPUT_DIR_RAWFILES_CONTENT)
-        unpacked_size = get_directory_size(OUTPUT_DIR_JSFILES_UNPACKED)
-        logger.info(f"Size of {OUTPUT_DIR_RAWFILES_CONTENT}: {raw_size / 1024 / 1024:.2f} MB")
-        logger.info(f"Size of {OUTPUT_DIR_JSFILES_UNPACKED}: {unpacked_size / 1024 / 1024:.2f} MB")
-        logger.info(f"Total size: {(raw_size + unpacked_size) / 1024 / 1024:.2f} MB")
-        logger.info("=" * 60)
+        if args.semgrep:
+            raw_size = get_directory_size(OUTPUT_DIR_RAWFILES_CONTENT)
+            unpacked_size = get_directory_size(OUTPUT_DIR_JSFILES_UNPACKED)
+            logger.info(f"Size of {OUTPUT_DIR_RAWFILES_CONTENT}: {raw_size / 1024 / 1024:.2f} MB")
+            logger.info(f"Size of {OUTPUT_DIR_JSFILES_UNPACKED}: {unpacked_size / 1024 / 1024:.2f} MB")
+            logger.info(f"Total size: {(raw_size + unpacked_size) / 1024 / 1024:.2f} MB")
+            logger.info("=" * 60)
 
     if args.semgrep:
         semgrep_secrets_scan_content()
 
-    grep_scan_secrets()
 
     logger.info("secrets scan completed")
 
